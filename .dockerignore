@@ -1,0 +1,25 @@
+# Dependencies (installed fresh inside the image; host copies break linux builds)
+node_modules
+**/node_modules
+
+# Build outputs
+.next
+**/.next
+dist
+**/dist
+.turbo
+**/.turbo
+*.tsbuildinfo
+
+# VCS / local
+.git
+.gitignore
+.DS_Store
+*.log
+
+# Secrets & local env (provided at runtime via compose `environment`)
+.env
+.env.*
+!.env.example
+!.env.prod.example
+

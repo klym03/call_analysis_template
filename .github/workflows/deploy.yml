@@ -1,0 +1,100 @@
+name: Deploy to Production
+
+on:
+  # TEMPLATE: manual-only so the template repo doesn't try to deploy without a
+  # configured VPS. In a real project, uncomment the push trigger below to
+  # auto-deploy on every push to main.
+  # push:
+  #   branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Write both files from the single ENV_PROD variable:
+      #  - .env.prod  → runtime env_file for every service
+      #  - .env       → compose variable interpolation (build args like
+      #                 NEXT_PUBLIC_API_URL baked into the web image)
+      - name: Write env files
+        run: |
+          printf '%s\n' "$ENV_PROD" > .env.prod
+          cp .env.prod .env
+          wc -l .env.prod
+        env:
+          ENV_PROD: ${{ secrets.ENV_PROD }}
+
+      - name: Copy files to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: ".,!.git,!node_modules,!.next"
+          target: /opt/call-analyzer
+          overwrite: true
+
+      - name: Build and deploy
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          command_timeout: 20m
+          script: |
+            set -e
+            cd /opt/call-analyzer
+
+            # ─── 1. Bring Postgres up FIRST (alone) ──────────────────────
+            # Schema must be reconciled BEFORE the api/web containers start,
+            # otherwise the new code can query a table/column that doesn't
+            # exist yet in the window before reconciliation completes.
+            echo "Starting Postgres..."
+            docker compose -f docker-compose.prod.yml up -d postgres
+
+            echo "Waiting for Postgres healthy..."
+            for i in $(seq 1 60); do
+              if docker compose -f docker-compose.prod.yml exec -T postgres \
+                   pg_isready -U "$(grep -E '^POSTGRES_USER=' .env.prod | cut -d= -f2)" \
+                   -d "$(grep -E '^POSTGRES_DB=' .env.prod | cut -d= -f2)" >/dev/null 2>&1; then
+                echo "Postgres healthy after ${i}s"
+                break
+              fi
+              sleep 1
+            done
+
+            # ─── 2. Reconcile schema (drizzle-kit push) ──────────────────
+            # schema.ts is the single source of truth. `push --force` applies
+            # the diff non-interactively. Runs in a throwaway api container so
+            # the schema is in place before the long-lived services start.
+            # Idempotent: a no-op when the DB already matches.
+            echo "Applying schema (drizzle-kit push)..."
+            docker compose -f docker-compose.prod.yml run --rm --build api \
+              pnpm --filter @repo/db exec drizzle-kit push --force
+
+            # NOTE: db:seed is intentionally NOT run automatically — it
+            # deactivates/recreates checklist rows on every run. Run it ONCE
+            # manually on a fresh database:
+            #   docker compose -f docker-compose.prod.yml run --rm api \
+            #     pnpm --filter @repo/db db:seed
+
+            # ─── 3. Build and start the rest of the stack ────────────────
+            echo "Building and starting api/web/nginx..."
+            docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
+
+            echo "Waiting for API healthy..."
+            for i in $(seq 1 60); do
+              if docker compose -f docker-compose.prod.yml exec -T api \
+                   wget -q --spider http://localhost:3001/api/health 2>/dev/null; then
+                echo "API healthy after ${i}s"
+                break
+              fi
+              sleep 1
+            done
+
+            echo ""
+            echo "=== Deploy Complete ==="
+            docker compose -f docker-compose.prod.yml ps
